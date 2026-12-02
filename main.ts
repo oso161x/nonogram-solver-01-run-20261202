@@ -39,19 +39,23 @@ function parsePuzzle(text) {
 
 // ---- belief propagation ----
 // Per-cell posterior marginals of one line given per-cell priors q (P(cell=1)).
+// Block products come from a prefix product of q (O(1) instead of an O(b)
+// loop), and the DP tables live in reused scratch buffers. The summation
+// order is unchanged, so beliefs match the original to float rounding.
 function lineMarginals(clue, q) {
   const n = q.length, k = clue.length, W = k + 1;
-  const fwd = new Float64Array((n + 1) * W);
-  const bwd = new Float64Array((n + 1) * W);
+  bpPrefQ[0] = 1;
+  for (let i = 0; i < n; i++) bpPrefQ[i + 1] = bpPrefQ[i] * q[i];
+  const fwd = bpFwd, bwd = bpBwd;
   fwd[0] = 1;
+  for (let j = 1; j <= k; j++) fwd[j] = 0;
   for (let i = 1; i <= n; i++) {
     fwd[i * W] = fwd[(i - 1) * W] * (1 - q[i - 1]);
     for (let j = 1; j <= k; j++) {
       let v = fwd[(i - 1) * W + j] * (1 - q[i - 1]);
       const b = clue[j - 1];
       if (i >= b) {
-        let bw = 1;
-        for (let t = i - b; t < i; t++) bw *= q[t];
+        const bw = bpPrefQ[i] / bpPrefQ[i - b];
         let prev;
         if (i - b === 0) prev = j - 1 === 0 ? 1 : 0;
         else prev = fwd[(i - b - 1) * W + j - 1] * (1 - q[i - b - 1]);
@@ -61,14 +65,14 @@ function lineMarginals(clue, q) {
     }
   }
   bwd[n * W] = 1;
+  for (let j = 1; j <= k; j++) bwd[n * W + j] = 0;
   for (let i = n - 1; i >= 0; i--) {
     bwd[i * W] = bwd[(i + 1) * W] * (1 - q[i]);
     for (let j = 1; j <= k; j++) {
       let v = bwd[(i + 1) * W + j] * (1 - q[i]);
       const b = clue[k - j];
       if (i + b <= n) {
-        let bw = 1;
-        for (let t = i; t < i + b; t++) bw *= q[t];
+        const bw = bpPrefQ[i + b] / bpPrefQ[i];
         let next;
         if (i + b === n) next = j - 1 === 0 ? 1 : 0;
         else next = bwd[(i + b + 1) * W + j - 1] * (1 - q[i + b]);
@@ -78,7 +82,7 @@ function lineMarginals(clue, q) {
     }
   }
   const total = fwd[n * W + k];
-  const marg = new Float64Array(n);
+  const marg = bpMarg;
   if (total <= 0) { for (let c = 0; c < n; c++) marg[c] = 0.5; return marg; }
   for (let c = 0; c < n; c++) {
     let p0 = 0;
@@ -97,8 +101,7 @@ function lineMarginals(clue, q) {
         if (e === n) after = t === k - 1 ? 1 : 0;
         else after = bwd[(e + 1) * W + k - t - 1] * (1 - q[e]);
         if (after === 0) continue;
-        let bw = 1;
-        for (let u = s; u < e; u++) bw *= q[u];
+        const bw = bpPrefQ[e] / bpPrefQ[s];
         p1 += before * bw * after;
       }
     }
@@ -143,122 +146,123 @@ function runBP(p) {
 }
 
 // ---- exact line solving (scratch buffers, no per-call allocation) ----
+// NOTE: only the booleans matter here. analyzeLine's return is used only as
+// "any placement exists" (propagate checks !tot), and only canFill/canEmpty
+// are read by propagate — the placement counts were dead weight, so the DP
+// is boolean-only now. Block-fit checks are O(1) via a prefix sum of EMPTY
+// cells, and canFill is accumulated with a difference array over block
+// placements instead of a per-cell O(k*b) scan.
 const MAXN = 70, MAXK = 36, SW = MAXK + 1;
 const pref = new Uint8Array((MAXN + 1) * SW);
-const cnt = new Float64Array((MAXN + 1) * SW);
 const suff = new Uint8Array((MAXN + 1) * SW);
-const cntS = new Float64Array((MAXN + 1) * SW);
 const canFill = new Uint8Array(MAXN);
 const canEmpty = new Uint8Array(MAXN);
-const fillCnt = new Float64Array(MAXN);
-const emptyCnt = new Float64Array(MAXN);
+const emptyPref = new Int32Array(MAXN + 1);
+const diffFill = new Int32Array(MAXN + 1);
+const bpFwd = new Float64Array((MAXN + 1) * SW);
+const bpBwd = new Float64Array((MAXN + 1) * SW);
+const bpMarg = new Float64Array(MAXN);
+const bpPrefQ = new Float64Array(MAXN + 1);
 
-// Full line analysis into scratch arrays. Returns placement count (0 = contradiction).
+// Full line analysis into scratch arrays. Returns 1 if any placement
+// exists, 0 on contradiction.
 function analyzeLine(clue, cells) {
   const n = cells.length, k = clue.length;
   const W = k + 1;
-  pref[0] = 1; cnt[0] = 1;
-  suff[n * W] = 1; cntS[n * W] = 1;
-  for (let j = 1; j <= k; j++) { pref[j] = 0; cnt[j] = 0; suff[n * W + j] = 0; cntS[n * W + j] = 0; }
+  emptyPref[0] = 0;
+  for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (cells[i] === EMPTY ? 1 : 0);
+  const fits = (s, e) => emptyPref[e] - emptyPref[s] === 0;
+  pref[0] = 1;
+  for (let j = 1; j <= k; j++) pref[j] = 0;
   for (let i = 1; i <= n; i++) {
     const ce = cells[i - 1] !== FILLED ? 1 : 0;
     pref[i * W] = (pref[(i - 1) * W] && ce) ? 1 : 0;
-    cnt[i * W] = pref[i * W] ? 1 : 0;
     for (let j = 1; j <= k; j++) {
-      let ok = 0, c = 0;
-      if (ce) { ok = pref[(i - 1) * W + j]; c = cnt[(i - 1) * W + j]; }
+      let ok = 0;
+      if (ce) ok = pref[(i - 1) * W + j];
       const b = clue[j - 1];
-      if (i >= b) {
-        let fit = 1;
-        for (let t = i - b; t < i; t++) if (cells[t] === EMPTY) { fit = 0; break; }
-        if (fit) {
-          if (i - b === 0) { if (j - 1 === 0) { ok = 1; c += 1; } }
-          else if (cells[i - b - 1] !== FILLED && pref[(i - b - 1) * W + j - 1]) {
-            ok = 1; c += cnt[(i - b - 1) * W + j - 1];
-          }
-        }
+      if (i >= b && fits(i - b, i)) {
+        if (i - b === 0) { if (j - 1 === 0) ok = 1; }
+        else if (cells[i - b - 1] !== FILLED && pref[(i - b - 1) * W + j - 1]) ok = 1;
       }
       pref[i * W + j] = ok;
-      cnt[i * W + j] = c > INF ? INF : c;
     }
   }
+  suff[n * W] = 1;
+  for (let j = 1; j <= k; j++) suff[n * W + j] = 0;
   for (let i = n - 1; i >= 0; i--) {
     const ce = cells[i] !== FILLED ? 1 : 0;
     suff[i * W] = (suff[(i + 1) * W] && ce) ? 1 : 0;
-    cntS[i * W] = suff[i * W] ? 1 : 0;
     for (let j = 1; j <= k; j++) {
-      let ok = 0, c = 0;
-      if (ce) { ok = suff[(i + 1) * W + j]; c = cntS[(i + 1) * W + j]; }
+      let ok = 0;
+      if (ce) ok = suff[(i + 1) * W + j];
       const b = clue[k - j];
-      if (i + b <= n) {
-        let fit = 1;
-        for (let t = i; t < i + b; t++) if (cells[t] === EMPTY) { fit = 0; break; }
-        if (fit) {
-          if (i + b === n) { if (j - 1 === 0) { ok = 1; c += 1; } }
-          else if (cells[i + b] !== FILLED && suff[(i + b + 1) * W + j - 1]) {
-            ok = 1; c += cntS[(i + b + 1) * W + j - 1];
-          }
-        }
+      if (i + b <= n && fits(i, i + b)) {
+        if (i + b === n) { if (j - 1 === 0) ok = 1; }
+        else if (cells[i + b] !== FILLED && suff[(i + b + 1) * W + j - 1]) ok = 1;
       }
       suff[i * W + j] = ok;
-      cntS[i * W + j] = c > INF ? INF : c;
     }
   }
-  const total = cnt[n * W + k];
-  if (!total) return 0;
-  for (let c = 0; c < n; c++) canFill[c] = 0, canEmpty[c] = 0, fillCnt[c] = 0, emptyCnt[c] = 0;
+  if (!pref[n * W + k]) return 0;
+  for (let c = 0; c < n; c++) canFill[c] = 0, canEmpty[c] = 0;
   for (let c = 0; c < n; c++) {
-    if (cells[c] === FILLED) { canFill[c] = 1; fillCnt[c] = total; continue; }
-    if (cells[c] === EMPTY) { canEmpty[c] = 1; emptyCnt[c] = total; continue; }
-    let fe = 0;
+    if (cells[c] === FILLED) { canFill[c] = 1; continue; }
+    if (cells[c] === EMPTY) { canEmpty[c] = 1; continue; }
     for (let j = 0; j <= k; j++) {
-      if (pref[c * W + j] && suff[(c + 1) * W + k - j]) {
-        canEmpty[c] = 1;
-        fe += cnt[c * W + j] * cntS[(c + 1) * W + k - j];
-        if (fe > INF) fe = INF;
-      }
+      if (pref[c * W + j] && suff[(c + 1) * W + k - j]) { canEmpty[c] = 1; break; }
     }
-    emptyCnt[c] = fe;
-    let ff = 0;
-    for (let t = 0; t < k; t++) {
-      const b = clue[t];
-      for (let s = c - b + 1; s <= c; s++) {
-        if (s < 0 || s + b > n) continue;
-        let fit = 1;
-        for (let u = s; u < s + b; u++) if (cells[u] === EMPTY) { fit = 0; break; }
-        if (!fit) continue;
-        const e = s + b;
-        let cb = 0;
-        if (s === 0) { if (t === 0) cb = 1; }
-        else if (cells[s - 1] !== FILLED && pref[(s - 1) * W + t]) cb = cnt[(s - 1) * W + t];
-        if (!cb) continue;
-        let ca = 0;
-        if (e === n) { if (t === k - 1) ca = 1; }
-        else if (cells[e] !== FILLED && suff[(e + 1) * W + k - t - 1]) ca = cntS[(e + 1) * W + k - t - 1];
-        if (!ca) continue;
-        canFill[c] = 1;
-        ff += cb * ca;
-        if (ff > INF) ff = INF;
-      }
-    }
-    fillCnt[c] = ff;
   }
-  return total;
+  for (let c = 0; c <= n; c++) diffFill[c] = 0;
+  for (let t = 0; t < k; t++) {
+    const b = clue[t];
+    for (let s = 0; s + b <= n; s++) {
+      if (!fits(s, s + b)) continue;
+      const e = s + b;
+      let cb;
+      if (s === 0) cb = t === 0 ? 1 : 0;
+      else cb = (cells[s - 1] !== FILLED && pref[(s - 1) * W + t]) ? 1 : 0;
+      if (!cb) continue;
+      let ca;
+      if (e === n) ca = t === k - 1 ? 1 : 0;
+      else ca = (cells[e] !== FILLED && suff[(e + 1) * W + k - t - 1]) ? 1 : 0;
+      if (!ca) continue;
+      diffFill[s]++; diffFill[e]--;
+    }
+  }
+  let run = 0;
+  for (let c = 0; c < n; c++) {
+    run += diffFill[c];
+    if (run > 0) canFill[c] = 1;
+  }
+  for (let c = 0; c < n; c++) {
+    if (cells[c] === FILLED) canFill[c] = 1;
+    else if (cells[c] === EMPTY) canFill[c] = 0;
+  }
+  return 1;
 }
 
 // Propagate a grid to a fixed point. Returns 1 solved, 0 stuck, -1 contradiction.
+// propagate() runs once per DFS node, so its work buffers are module scratch
+// (reset at each call; propagate is never re-entrant — dfs calls it, returns,
+// then recurses).
+const propRowBuf = new Int8Array(MAXN);
+const propColBuf = new Int8Array(MAXN);
+const propRowDirty = new Uint8Array(MAXN);
+const propColDirty = new Uint8Array(MAXN);
+const propStack = new Int32Array(2 * MAXN);
 function propagate(g, W, H, rowClues, colClues, dirtyRows, dirtyCols) {
-  const rowBuf = new Int8Array(Math.max(W, H));
-  const colBuf = new Int8Array(Math.max(W, H));
-  const rowDirty = new Uint8Array(H);
-  const colDirty = new Uint8Array(W);
-  const stack = [];
-  for (let y = 0; y < H; y++) if (!dirtyRows || dirtyRows[y]) { rowDirty[y] = 1; stack.push(y); }
-  for (let x = 0; x < W; x++) if (!dirtyCols || dirtyCols[x]) { colDirty[x] = 1; stack.push(H + x); }
+  const rowBuf = propRowBuf, colBuf = propColBuf;
+  const rowDirty = propRowDirty, colDirty = propColDirty;
+  let sp = 0;
+  for (let y = 0; y < H; y++) rowDirty[y] = 0;
+  for (let x = 0; x < W; x++) colDirty[x] = 0;
+  for (let y = 0; y < H; y++) if (!dirtyRows || dirtyRows[y]) { rowDirty[y] = 1; propStack[sp++] = y; }
+  for (let x = 0; x < W; x++) if (!dirtyCols || dirtyCols[x]) { colDirty[x] = 1; propStack[sp++] = H + x; }
   let unknown = 0;
   for (let i = 0; i < W * H; i++) if (g[i] === UNKNOWN) unknown++;
-  while (stack.length) {
-    const id = stack.pop();
+  while (sp > 0) {
+    const id = propStack[--sp];
     if (id < H) {
       const y = id;
       if (!rowDirty[y]) continue;
@@ -270,10 +274,10 @@ function propagate(g, W, H, rowClues, colClues, dirtyRows, dirtyCols) {
         if (g[y * W + x] !== UNKNOWN) continue;
         if (canFill[x] && !canEmpty[x]) {
           g[y * W + x] = FILLED; unknown--;
-          if (!colDirty[x]) { colDirty[x] = 1; stack.push(H + x); }
+          if (!colDirty[x]) { colDirty[x] = 1; propStack[sp++] = H + x; }
         } else if (!canFill[x] && canEmpty[x]) {
           g[y * W + x] = EMPTY; unknown--;
-          if (!colDirty[x]) { colDirty[x] = 1; stack.push(H + x); }
+          if (!colDirty[x]) { colDirty[x] = 1; propStack[sp++] = H + x; }
         }
       }
     } else {
@@ -287,10 +291,10 @@ function propagate(g, W, H, rowClues, colClues, dirtyRows, dirtyCols) {
         if (g[y * W + x] !== UNKNOWN) continue;
         if (canFill[y] && !canEmpty[y]) {
           g[y * W + x] = FILLED; unknown--;
-          if (!rowDirty[y]) { rowDirty[y] = 1; stack.push(y); }
+          if (!rowDirty[y]) { rowDirty[y] = 1; propStack[sp++] = y; }
         } else if (!canFill[y] && canEmpty[y]) {
           g[y * W + x] = EMPTY; unknown--;
-          if (!rowDirty[y]) { rowDirty[y] = 1; stack.push(y); }
+          if (!rowDirty[y]) { rowDirty[y] = 1; propStack[sp++] = y; }
         }
       }
     }
